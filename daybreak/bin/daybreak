@@ -1,0 +1,562 @@
+#!/usr/bin/python3
+"""daybreak — sets the desk up for the morning, before you sit down.
+
+  1. Amphetamine: stop allowing display sleep, if a session is live and
+     currently allows it.
+  2. Displays: woken, if they are asleep.
+  3. amaran Verge Max: on, 15% at 3200K.
+  4. Govee light bars: on, 22%.
+
+  daybreak run [--force]   do it; --force skips the calendar checks
+  daybreak status          read every device, change nothing
+  daybreak devices         list the lights amaran Desktop and the LAN can see
+  daybreak setup           pick the two lights and save their ids
+
+launchd fires `daybreak run` at 6:15 on weekdays. The script itself skips
+weekends, Thanksgiving and Christmas, and anything later than noon — launchd
+runs a missed job when the Mac next wakes, which could be Saturday or 3pm.
+
+Each step stands alone: an app that is not running or a light that does not
+answer is logged and skipped, never launched, and never stops the others.
+Nothing here needs a cloud account — amaran Desktop is driven over its
+localhost socket and the Govee bars over the LAN API.
+
+Which lamp and which light bars is machine-specific, so their ids live in
+~/.config/daybreak/config.json, written by `daybreak setup`. Run it again if
+a light is replaced or re-paired.
+
+Log: ~/.local/state/daybreak.log
+"""
+import base64
+import datetime
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+AMARAN_PERCENT = 15
+AMARAN_KELVIN = 3200
+AMARAN_PORT = 33782
+
+GOVEE_PERCENT = 22
+
+LATEST_HOUR = 12                        # a run that starts after this is stale
+LOG = os.path.expanduser("~/.local/state/daybreak.log")
+CONFIG = os.path.expanduser("~/.config/daybreak/config.json")
+
+
+def config():
+    try:
+        with open(CONFIG) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def configured(key):
+    value = config().get(key)
+    if not value:
+        raise RuntimeError("no %s in %s — run `daybreak setup`"
+                           % (key, CONFIG.replace(os.path.expanduser("~"), "~")))
+    return value
+
+
+def log(msg):
+    line = "%s  %s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
+    print(line, flush=True)
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+# ── calendar ────────────────────────────────────────────────────────────────
+
+def thanksgiving(year):
+    """Fourth Thursday of November."""
+    first = datetime.date(year, 11, 1)
+    return first + datetime.timedelta(days=(3 - first.weekday()) % 7 + 21)
+
+
+def skip_reason(now):
+    """Why today's run should not happen, or None."""
+    day = now.date()
+    if day.weekday() >= 5:
+        return "weekend"
+    if (day.month, day.day) == (12, 25):
+        return "Christmas"
+    if day == thanksgiving(day.year):
+        return "Thanksgiving"
+    if now.hour >= LATEST_HOUR:
+        return "past %d:00, too late to be this morning's run" % LATEST_HOUR
+    return None
+
+
+# ── Amphetamine ─────────────────────────────────────────────────────────────
+
+def running(process):
+    return subprocess.run(["/usr/bin/pgrep", "-xq", process]).returncode == 0
+
+
+def amphetamine(command):
+    """Send one command from Amphetamine's scripting dictionary."""
+    out = subprocess.run(
+        ["/usr/bin/osascript", "-e", 'tell application "Amphetamine" to ' + command],
+        capture_output=True, text=True, timeout=20)
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr.strip() or "osascript failed")
+    return out.stdout.strip()
+
+
+def amphetamine_state():
+    """(session live, display sleep allowed), or None when the app is not up.
+    Asking would launch it, so look for the process first."""
+    if not running("Amphetamine"):
+        return None
+    return (amphetamine("session is active") == "true",
+            amphetamine("display sleep allowed") == "true")
+
+
+def step_amphetamine():
+    state = amphetamine_state()
+    if state is None:
+        return "not running, left alone"
+    live, allowed = state
+    if not live:
+        return "no live session, left alone"
+    if not allowed:
+        return "display sleep already off"
+    amphetamine("prevent display sleep")
+    if amphetamine("display sleep allowed") == "true":
+        raise RuntimeError("still allows display sleep after being told not to")
+    return "display sleep switched off for the live session"
+
+
+# ── displays ────────────────────────────────────────────────────────────────
+
+def display_asleep():
+    """True, False, or None when it cannot be told. Read from the power log:
+    CGDisplayIsAsleep says "awake" for a sleeping display on a locked Mac."""
+    out = subprocess.run(["/usr/bin/pmset", "-g", "log"], capture_output=True,
+                         text=True, errors="replace", timeout=30).stdout
+    at = max(out.rfind("Display is turned on"), out.rfind("Display is turned off"))
+    if at < 0:
+        return None
+    return out.startswith("Display is turned off", at)
+
+
+def step_display():
+    """Runs after Amphetamine, so the displays wake into a session that will
+    keep them up. With no such session they wake and later idle back to
+    sleep on the system's own timer. A locked Mac wakes to the lock screen."""
+    if display_asleep() is False:
+        return "already awake"
+    for _ in range(3):
+        # Declares user activity, which is what wakes a sleeping display.
+        subprocess.run(["/usr/bin/caffeinate", "-u", "-t", "5"], timeout=15)
+        asleep = display_asleep()
+        if asleep is False:
+            return "woken"
+        if asleep is None:
+            return "asked to wake (the power log does not say whether they did)"
+    raise RuntimeError("still asleep after being woken")
+
+
+# ── amaran Desktop ──────────────────────────────────────────────────────────
+
+class Amaran:
+    """amaran Desktop's localhost WebSocket — the one its Stream Deck plugin
+    uses. Requests are JSON; intensity is in tenths of a percent. The app
+    requires a token field but does not check what is in it."""
+
+    def __init__(self, node=None, timeout=4):
+        self.node = node
+        self.sock = socket.create_connection(("127.0.0.1", AMARAN_PORT), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\n"
+            "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n" % (AMARAN_PORT, key)).encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = self.sock.recv(1024)
+            if not chunk:
+                raise RuntimeError("closed during handshake")
+            head += chunk
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise RuntimeError("no WebSocket upgrade: %r" % head.split(b"\r\n", 1)[0])
+        self.buf = head.split(b"\r\n\r\n", 1)[1]
+        self.seq = 0
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("connection closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _send_text(self, text):
+        data = text.encode()
+        mask = os.urandom(4)
+        if len(data) < 126:
+            head = struct.pack("!BB", 0x81, 0x80 | len(data))
+        else:
+            head = struct.pack("!BBH", 0x81, 0x80 | 126, len(data))
+        self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def _recv_text(self):
+        while True:
+            b0, b1 = self._read(2)
+            n = b1 & 0x7F
+            if n == 126:
+                n = struct.unpack("!H", self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack("!Q", self._read(8))[0]
+            payload = self._read(n)
+            if b0 & 0x0F == 1:
+                return payload.decode()
+            if b0 & 0x0F == 8:
+                raise RuntimeError("connection closed")
+
+    def call(self, action, args=None):
+        self.seq += 1
+        rid = "daybreak-%d" % self.seq
+        req = {"version": 2, "type": "request", "client_id": "daybreak",
+               "request_id": rid, "action": action, "token": "daybreak"}
+        if self.node is not None:
+            req["node_id"] = self.node
+        if args is not None:
+            req["args"] = args
+        self._send_text(json.dumps(req))
+        while True:  # change events for other clients share the socket
+            msg = json.loads(self._recv_text())
+            if msg.get("type") == "response" and msg.get("request_id", rid) == rid:
+                if msg.get("code") != 0:
+                    raise RuntimeError("%s: %s" % (action, msg.get("message")))
+                return msg.get("data")
+
+    def devices(self):
+        """[(id, name)] for every light and group the app knows."""
+        return [(d["id"], d.get("name", "")) for d in self.call("get_device_list") or []]
+
+    def state(self):
+        cct = self.call("get_cct") or {}
+        return {"on": not self.call("get_sleep"),
+                "percent": cct.get("intensity", 0) / 10,
+                "kelvin": cct.get("cct")}
+
+
+def step_amaran():
+    if not running("amaran Desktop"):
+        return "amaran Desktop not running, left alone"
+    want = {"on": True, "percent": AMARAN_PERCENT, "kelvin": AMARAN_KELVIN}
+    lamp = Amaran(configured("amaran_node"))
+    try:
+        before = lamp.state()
+        if before == want:
+            return "already on at %d%% %dK" % (AMARAN_PERCENT, AMARAN_KELVIN)
+        # Level and colour first, so the lamp wakes at 15% and not at
+        # whatever it was last left on.
+        for _ in range(3):
+            lamp.call("set_cct", {"cct": AMARAN_KELVIN, "intensity": AMARAN_PERCENT * 10})
+            lamp.call("set_sleep", {"sleep": False})
+            time.sleep(0.6)
+            if lamp.state() == want:
+                return "on at %d%% %dK (was %s)" % (
+                    AMARAN_PERCENT, AMARAN_KELVIN, describe(before))
+        raise RuntimeError("lamp reports %s" % describe(lamp.state()))
+    finally:
+        lamp.close()
+
+
+def describe(state):
+    if state.get("kelvin"):
+        level = "%g%% %sK" % (state["percent"], state["kelvin"])
+    else:
+        level = "%g%%" % state["percent"]
+    return "%s, %s" % ("on" if state["on"] else "off", level)
+
+
+# ── Govee, LAN API ──────────────────────────────────────────────────────────
+
+class Govee:
+    """Govee's LAN API: JSON over UDP. Commands go to the device on 4003 and
+    it answers on 4002. The address is found by multicast scan on every run,
+    so a new DHCP lease changes nothing."""
+
+    def __init__(self):
+        self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        self.rx.bind(("", 4002))
+        self.tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        self.ip = None
+
+    def close(self):
+        self.rx.close()
+        self.tx.close()
+
+    def _await(self, cmd, seconds, match=lambda data: True):
+        end = time.time() + seconds
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return None
+            self.rx.settimeout(left)
+            try:
+                raw, _ = self.rx.recvfrom(4096)
+                msg = json.loads(raw.decode()).get("msg", {})
+            except socket.timeout:
+                return None
+            except ValueError:
+                continue
+            if msg.get("cmd") == cmd and match(msg.get("data", {})):
+                return msg["data"]
+
+    SCAN = json.dumps({"msg": {"cmd": "scan", "data": {"account_topic": "reserve"}}})
+
+    def find(self, device):
+        for _ in range(4):
+            self.tx.sendto(self.SCAN.encode(), ("239.255.255.250", 4001))
+            data = self._await("scan", 2.5, lambda d: d.get("device") == device)
+            if data:
+                self.ip = data["ip"]
+                return
+        raise RuntimeError("no answer on the LAN (is LAN Control still on in the Govee app?)")
+
+    def devices(self):
+        """[(id, "SKU at ip")] for everything that answers a scan."""
+        found = {}
+        for _ in range(2):
+            self.tx.sendto(self.SCAN.encode(), ("239.255.255.250", 4001))
+            end = time.time() + 2
+            while time.time() < end:
+                data = self._await("scan", end - time.time())
+                if data and data.get("device"):
+                    found[data["device"]] = "%s at %s" % (data.get("sku", "?"), data.get("ip", "?"))
+        return sorted(found.items())
+
+    def send(self, cmd, data):
+        self.tx.sendto(json.dumps({"msg": {"cmd": cmd, "data": data}}).encode(),
+                       (self.ip, 4003))
+
+    def state(self):
+        for _ in range(3):
+            self.send("devStatus", {})
+            data = self._await("devStatus", 1.5)
+            if data:
+                return {"on": data.get("onOff") == 1, "percent": data.get("brightness")}
+        raise RuntimeError("found at %s but it does not report its status" % self.ip)
+
+
+def step_govee():
+    want = {"on": True, "percent": GOVEE_PERCENT}
+    device = configured("govee_device")
+    bars = Govee()
+    try:
+        bars.find(device)
+        before = bars.state()
+        if before == want:
+            return "already on at %d%%" % GOVEE_PERCENT
+        for _ in range(3):
+            bars.send("turn", {"value": 1})
+            time.sleep(0.3)
+            bars.send("brightness", {"value": GOVEE_PERCENT})
+            time.sleep(0.8)
+            if bars.state() == want:
+                return "on at %d%% (was %s)" % (GOVEE_PERCENT, describe(before))
+        raise RuntimeError("bars report %s" % describe(bars.state()))
+    finally:
+        bars.close()
+
+
+# ── commands ────────────────────────────────────────────────────────────────
+
+STEPS = (("amphetamine", step_amphetamine),
+         ("display", step_display),
+         ("amaran", step_amaran),
+         ("govee", step_govee))
+
+
+def cmd_run(force):
+    reason = None if force else skip_reason(datetime.datetime.now())
+    if reason:
+        log("skipped: %s" % reason)
+        return 0
+    failed = 0
+    for name, step in STEPS:
+        try:
+            log("%-12s %s" % (name, step()))
+        except Exception as e:  # one dead device must not stop the others
+            failed += 1
+            log("%-12s FAILED: %s" % (name, e))
+    return 1 if failed else 0
+
+
+def cmd_status():
+    def amph():
+        state = amphetamine_state()
+        if state is None:
+            return "not running"
+        return "session %s, display sleep %s" % (
+            "live" if state[0] else "not live", "allowed" if state[1] else "off")
+
+    def display():
+        return {True: "asleep", False: "awake", None: "unknown"}[display_asleep()]
+
+    def amaran():
+        if not running("amaran Desktop"):
+            return "amaran Desktop not running"
+        lamp = Amaran(configured("amaran_node"))
+        try:
+            return describe(lamp.state())
+        finally:
+            lamp.close()
+
+    def govee():
+        device = configured("govee_device")
+        bars = Govee()
+        try:
+            bars.find(device)
+            return "%s at %s" % (describe(bars.state()), bars.ip)
+        finally:
+            bars.close()
+
+    failed = 0
+    for name, read in (("amphetamine", amph), ("display", display), ("amaran", amaran), ("govee", govee)):
+        try:
+            print("%-12s %s" % (name, read()), flush=True)
+        except Exception as e:
+            failed += 1
+            print("%-12s FAILED: %s" % (name, e), flush=True)
+    reason = skip_reason(datetime.datetime.now())
+    print("%-12s %s" % ("right now", "would skip: " + reason if reason else "would run"))
+    return 1 if failed else 0
+
+
+def discover():
+    """{config key: [(id, label)]} or an error string, for both kinds of light."""
+    def amaran():
+        if not running("amaran Desktop"):
+            raise RuntimeError("amaran Desktop is not running")
+        app = Amaran()
+        try:
+            return app.devices()
+        finally:
+            app.close()
+
+    def govee():
+        lan = Govee()
+        try:
+            return lan.devices()
+        finally:
+            lan.close()
+
+    found = {}
+    for key, look in (("amaran_node", amaran), ("govee_device", govee)):
+        try:
+            found[key] = look()
+        except Exception as e:
+            found[key] = str(e)
+    return found
+
+
+TITLES = (("amaran_node", "amaran Desktop"), ("govee_device", "Govee on the LAN"))
+
+
+def cmd_devices():
+    found, current = discover(), config()
+    for key, title in TITLES:
+        print(title)
+        if isinstance(found[key], str):
+            print("  FAILED: %s" % found[key])
+        elif not found[key]:
+            print("  nothing found")
+        else:
+            for ident, label in found[key]:
+                mark = "*" if current.get(key) == ident else " "
+                print("  %s %-34s %s" % (mark, ident, label))
+        if current.get(key) and not isinstance(found[key], str) \
+                and current[key] not in [i for i, _ in found[key]]:
+            print("  ! configured id %s was not found" % current[key])
+    print("* = saved in %s" % CONFIG.replace(os.path.expanduser("~"), "~"))
+    return 0
+
+
+def choose(title, options, current):
+    """The one id to save: the only real choice, or whichever is picked."""
+    # amaran Desktop lists a built-in group of every light next to the lights.
+    real = [o for o in options if o[1] != "All"] or options
+    if len(real) == 1:
+        return real[0]
+    if not sys.stdin.isatty():
+        raise RuntimeError("%d candidates and no terminal to ask on" % len(options))
+    print(title)
+    default = None
+    for n, (ident, label) in enumerate(options, 1):
+        if ident == current:
+            default = n
+        print("  %d) %-34s %s%s" % (n, ident, label, "  (current)" if ident == current else ""))
+    while True:
+        answer = input("which? %s" % ("[%d] " % default if default else "")).strip()
+        if not answer and default:
+            return options[default - 1]
+        if answer.isdigit() and 1 <= int(answer) <= len(options):
+            return options[int(answer) - 1]
+
+
+def cmd_setup():
+    found, saved = discover(), config()
+    failed = 0
+    for key, title in TITLES:
+        try:
+            if isinstance(found[key], str):
+                raise RuntimeError(found[key])
+            if not found[key]:
+                raise RuntimeError("nothing found")
+            ident, label = choose(title, found[key], saved.get(key))
+            changed = "" if saved.get(key) == ident else "  (was %s)" % saved.get(key, "unset")
+            saved[key] = ident
+            print("%-18s %s  %s%s" % (title, ident, label, changed))
+        except Exception as e:
+            failed += 1
+            print("%-18s FAILED: %s — keeping %s" % (title, e, saved.get(key, "nothing")))
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG + ".tmp", "w") as f:
+        json.dump(saved, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(CONFIG + ".tmp", CONFIG)
+    print("saved %s" % CONFIG.replace(os.path.expanduser("~"), "~"))
+    return 1 if failed else 0
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "run" and set(argv[2:]) <= {"--force"}:
+        return cmd_run("--force" in argv[2:])
+    if argv[1:] == ["status"]:
+        return cmd_status()
+    if argv[1:] == ["devices"]:
+        return cmd_devices()
+    if argv[1:] == ["setup"]:
+        return cmd_setup()
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

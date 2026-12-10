@@ -12,6 +12,8 @@ if [ "${1:-}" = "diff" ]; then
   done
   PLIST="$HOME/Library/LaunchAgents/com.toolbelt.flow-mic-daemon.plist"
   sed "s|__HOME__|$HOME|g" flow-mic/launchd/com.toolbelt.flow-mic-daemon.plist.template | diff -u "$PLIST" - || rc=1
+  PLIST="$HOME/Library/LaunchAgents/com.toolbelt.daybreak.plist"
+  sed "s|__HOME__|$HOME|g" daybreak/launchd/com.toolbelt.daybreak.plist.template | diff -uN "$PLIST" - || rc=1
   for f in hammerspoon/lua/*.lua; do
     diff -uN "$HOME/.hammerspoon/$(basename "$f")" "$f" || rc=1
   done
@@ -27,6 +29,7 @@ xcode-select -p >/dev/null 2>&1 || { echo "Xcode Command Line Tools required (xc
 ./blackout/install.sh
 ./flow-mic/install.sh
 ./srs/install.sh
+./daybreak/install.sh
 if [ -x /opt/homebrew/bin/SwitchAudioSource ]; then
   ./audio-switch/install.sh
 else

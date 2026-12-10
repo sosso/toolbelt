@@ -11,6 +11,7 @@ Small macOS utilities, each in its own directory with an `install.sh`.
 | [`audio-switch`](audio-switch/) | Output-device switching scripts (receiver ↔ built-in speakers) with silent applet wrappers for Stream Deck dock/undock multi-actions. |
 | [`ghostty-split`](ghostty-split/) | Splits the focused Ghostty pane 50/50 downward and starts a Claude Code session in it, in the same working directory. Driven by a Shortcuts.app hotkey. |
 | [`srs`](srs/) | Spaced-repetition drills that pop up from the menu bar at random — terminal line editing in real zsh, Claude Code's prompt keys, lateral joins against DuckDB — with Leitner boxes, a daily streak and graduation. Holds off while a Focus is on. |
+| [`daybreak`](daybreak/) | launchd agent that sets the desk up at 6:15 on weekday mornings: stops Amphetamine's live session allowing display sleep, wakes the displays, brings the amaran key light up to 15% at 3200K and the Govee light bars to 22%. Skips Thanksgiving and Christmas. All local — no cloud, no Stream Deck. |
 | [`hammerspoon`](hammerspoon/) | Menu bar item for your open pull requests, bucketed by whether they can actually merge — CI state, conflicts, review — from one `gh` GraphQL call. Plus the Dracula-themed styling library it is built on. |
 
 [srs](srs/) in action — a first popup teaches before it asks:
